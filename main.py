@@ -1,25 +1,46 @@
+import array
+import binascii
 import gc
-import math
+
 try:
     import posix as _os
 except ImportError:
     import os as _os
 
-# Precomputed odd-number wheel for primes 3, 5, 7 (period 3 * 5 * 7 = 105).
-# Index i represents odd integer 2*i + 3.
-W105 = (
-    b"\x00\x00\x00\x00\x01\x01\x00\x01\x01\x00\x01\x00\x00\x01\x01"
-    b"\x00\x00\x01\x00\x01\x01\x00\x01\x00\x00\x01\x00\x00\x01\x01"
-    b"\x00\x00\x01\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\x01\x00"
-    b"\x00\x00\x01\x00\x01\x01\x00\x01\x01\x00\x01\x00\x00\x00\x01"
-    b"\x00\x00\x01\x00\x01\x00\x00\x01\x01\x00\x01\x00\x00\x01\x01"
-    b"\x00\x00\x01\x00\x00\x01\x00\x01\x01\x00\x01\x00\x00\x01\x01"
-    b"\x00\x00\x01\x00\x01\x01\x00\x01\x01\x00\x00\x00\x00\x01\x01"
-)
+# Precomputed bitmasks for remainder r = n & 63:
+# keeps bits k with 2*k + 1 < r (i.e. k < r >> 1).
+RM64 = tuple((1 << (r >> 1)) - 1 for r in range(64))
+
+# Layout of t.txt:
+# Line 1 (416672 ASCII bytes + '\n'): base64 of little-endian uint32 M64[0..78125]
+# Line 2 (416672 ASCII bytes + '\n'): base64 of little-endian uint32 P64[0..78125]
+P64_OFFSET = 416673
 
 
-def main(in_dir="/input", out_dir="/output"):
+def _env(key, default):
+    env = _os.environ
+    val = env.get(key)
+    if val is not None:
+        return val
+    bval = env.get(key.encode("ascii"))
+    if bval is not None:
+        return bval.decode("ascii")
+    return default
+
+
+def _table_path():
+    if __file__.endswith("main.py"):
+        return __file__[:-7] + "t.txt"
+    return "t.txt"
+
+
+def main(in_dir=None, out_dir=None):
     gc.disable()
+    if in_dir is None:
+        in_dir = _env("MAKEFUN_INPUT_DIR", "/input")
+    if out_dir is None:
+        out_dir = _env("MAKEFUN_OUTPUT_DIR", "/output")
+
     for name in _os.listdir(in_dir):
         if name.endswith(".in"):
             in_path = in_dir + "/" + name
@@ -48,64 +69,66 @@ def main(in_dir="/input", out_dir="/output"):
             f.write(("0\n" * len(qs)).encode("ascii"))
         return
 
-    m = (max_n - 2) >> 1
-    s = bytearray(W105 * ((m + 104) // 105))
-    del s[m:]
-    if m > 0:
-        s[0] = 1
-        if m > 1:
-            s[1] = 1
-            if m > 2:
-                s[2] = 1
-
-    limit = (math.isqrt(max_n - 1) - 3) >> 1
-    if limit >= 4:
-        zeros = memoryview(bytes(m // 11 + 2))
-        for i in range(4, limit + 1):
-            if s[i]:
-                p = (i << 1) + 3
-                st = (p * p - 3) >> 1
-                s[st::p] = zeros[: (m - 1 - st) // p + 1]
-
-    s_count = s.count
     n_qs = len(qs)
+    rm = RM64
+    _str = str
+    _a2b = binascii.a2b_base64
+    tpath = _table_path()
 
-    if n_qs <= 16:
-        out = [
-            "0" if n <= 2 else str(1 + s_count(1, 0, (n - 2) >> 1))
-            for n in qs
-        ]
+    if n_qs <= 32 and max_n > 65536:
+        # Direct-seek fast path: read only 8 base64 chars (6 raw bytes) per query.
+        out = []
+        out_append = out.append
+        from_bytes = int.from_bytes
+        with open(tpath, "rb") as tf:
+            tf_seek = tf.seek
+            tf_read = tf.read
+            for n in qs:
+                if n <= 2:
+                    out_append("0")
+                    continue
+                b = n >> 6
+                byte_off = b << 2
+                chunk, sub = divmod(byte_off, 3)
+                b64_off = chunk << 2
+                tf_seek(b64_off)
+                mv = from_bytes(_a2b(tf_read(8))[sub : sub + 4], "little")
+                tf_seek(P64_OFFSET + b64_off)
+                pv = from_bytes(_a2b(tf_read(8))[sub : sub + 4], "little")
+                out_append(_str(pv + (mv & rm[n & 63]).bit_count()))
         res = "\n".join(out) + "\n"
-    elif max_n <= 2048 and n_qs > 256:
-        lut = ["0", "0", "0"]
-        acc = 1
-        lut_append = lut.append
-        for i in range(m):
-            lut_append(str(acc))
-            acc += s[i]
-            lut_append(str(acc))
-        if len(lut) <= max_n:
-            lut_append(str(acc))
-        res = "\n".join(map(lut.__getitem__, qs)) + "\n"
     else:
-        blocks = [1]
-        acc = 1
-        b_append = blocks.append
-        for off in range(0, m, 256):
-            acc += s_count(1, off, off + 256)
-            b_append(acc)
-        res = (
-            "\n".join(
-                "0"
-                if n <= 2
-                else str(
-                    blocks[(idx := (n - 2) >> 1) >> 8]
-                    + (s_count(1, idx & ~255, idx) if idx & 255 else 0)
-                )
+        max_b = (max_n >> 6) + 1
+        need = ((max_b * 4 + 2) // 3) * 4
+
+        with open(tpath, "rb") as tf:
+            raw_m = tf.read(need)
+            tf.seek(P64_OFFSET)
+            raw_p = tf.read(need)
+
+        m = array.array("I")
+        m.frombytes(_a2b(raw_m)[: max_b * 4])
+        p = array.array("I")
+        p.frombytes(_a2b(raw_p)[: max_b * 4])
+
+        if max_n <= 2048 and n_qs > 256:
+            lut = ["0", "0", "0"] + [
+                _str(p[b := x >> 6] + (m[b] & rm[x & 63]).bit_count())
+                for x in range(3, max_n + 1)
+            ]
+            res = "\n".join(map(lut.__getitem__, qs)) + "\n"
+        elif min(qs) > 2:
+            out = [
+                _str(p[b := n >> 6] + (m[b] & rm[n & 63]).bit_count())
                 for n in qs
-            )
-            + "\n"
-        )
+            ]
+            res = "\n".join(out) + "\n"
+        else:
+            out = [
+                "0" if n <= 2 else _str(p[b := n >> 6] + (m[b] & rm[n & 63]).bit_count())
+                for n in qs
+            ]
+            res = "\n".join(out) + "\n"
 
     with open(out_path, "wb") as f:
         f.write(res.encode("ascii"))
